@@ -182,14 +182,51 @@ class ModelRunner:
                         tools=self._tools,
                         extra_headers=self.DEFAULT_HEADERS,
                     )
-                return _ChatResult.from_tool_auto(output)
+                result = _ChatResult.from_tool_auto(output)
+                if result.error and "Stream must be set to true" in result.error:
+                    return await self._chat_with_stream_events(prompt=prompt, system_prompt=system_prompt)
+                return result
         except TimeoutError:
             return _ChatResult(
                 text="",
                 error=f"model_timeout: no response within {self._model_timeout_seconds}s",
             )
         except Exception as exc:
+            if "Stream must be set to true" in str(exc):
+                return await self._chat_with_stream_events(prompt=prompt, system_prompt=system_prompt)
             logger.exception("model.call.error")
+            return _ChatResult(text="", error=f"model_call_error: {exc!s}")
+
+    async def _chat_with_stream_events(self, *, prompt: str, system_prompt: str) -> _ChatResult:
+        """Fallback for providers that require stream=true even for tool-capable chat."""
+        try:
+            event_stream = await self._tape.tape.stream_events_async(
+                prompt=prompt,
+                system_prompt=system_prompt,
+                max_tokens=self._max_tokens,
+                tools=self._tools,
+                extra_headers=self.DEFAULT_HEADERS,
+            )
+
+            parts: list[str] = []
+            saw_tool_activity = False
+            async for event in event_stream:
+                if event.kind == "text":
+                    delta = event.data.get("delta")
+                    if isinstance(delta, str) and delta:
+                        parts.append(delta)
+                elif event.kind in {"tool_call", "tool_result"}:
+                    saw_tool_activity = True
+                elif event.kind == "error":
+                    message = event.data.get("message")
+                    return _ChatResult(text="", error=f"model_call_error: {message or 'stream error'}")
+
+            text = "".join(parts).strip()
+            if saw_tool_activity:
+                return _ChatResult(text=text, followup_prompt=TOOL_CONTINUE_PROMPT)
+            return _ChatResult(text=text)
+        except Exception as exc:
+            logger.exception("model.call.stream_fallback_error")
             return _ChatResult(text="", error=f"model_call_error: {exc!s}")
 
     def _render_system_prompt(self) -> str:
